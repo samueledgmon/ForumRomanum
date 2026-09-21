@@ -1,0 +1,99 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+
+local PlayerSetupServer = {}
+
+-- Config
+local ROME_GROUP_ID = 33154360
+local ROME_MAIN_GROUP_ID = 32324400
+local LICTORS_GROUP_ID = 33206721
+
+function PlayerSetupServer.Start()
+	local function onCharacterAdded(player: Player, character: Model)
+		local hum = character:WaitForChild("Humanoid") :: Humanoid
+
+		---------------------------------------------------------
+		-- 1. AERO15 Core Setup
+		---------------------------------------------------------
+		local humanoidDescription = Players:GetHumanoidDescriptionFromUserId(player.UserId)
+		
+		humanoidDescription.HeightScale     = 1
+		humanoidDescription.WidthScale      = 1
+		humanoidDescription.DepthScale      = 1
+		humanoidDescription.HeadScale       = 1
+		humanoidDescription.BodyTypeScale   = 0
+		humanoidDescription.ProportionScale = 0.5 
+
+		-- Optionally force blocky (can be controlled via an attribute on this module if needed)
+		-- humanoidDescription.Head = 0 
+		-- ...
+
+		hum:ApplyDescription(humanoidDescription)
+
+		if game:GetService("StarterPlayer").CharacterUseJumpPower then
+			hum.JumpPower = game:GetService("StarterPlayer").CharacterJumpPower
+		else
+			hum.JumpHeight = game:GetService("StarterPlayer").CharacterJumpHeight
+		end
+
+		---------------------------------------------------------
+		-- 2. NameTags Setup
+		---------------------------------------------------------
+		local nameTagTemplate = ReplicatedStorage:FindFirstChild("NameTag")
+		if nameTagTemplate then
+			local tag = nameTagTemplate:Clone()
+			
+			if player:IsInGroup(ROME_GROUP_ID) then
+				local role = player:GetRoleInGroup(ROME_GROUP_ID)
+				tag.GroupRank.Text = "ROMA"
+				tag.GroupRank.TextColor3 = Color3.fromRGB(196, 40, 28)
+				tag.UserName.Text = player.Name .. " | " .. role
+			else
+				tag.GroupRank.Text = ""
+				tag.UserName.Text = player.Name .. " | Visitor"
+			end
+			
+			tag.Parent = character:WaitForChild("Head")
+		end
+
+		---------------------------------------------------------
+		-- 3. Group Rank Tools Setup
+		---------------------------------------------------------
+		if player:GetRankInGroup(LICTORS_GROUP_ID) >= 25 then 
+			local cuffs = ServerStorage:FindFirstChild("Cuffs [Drag]")
+			local fasces = ServerStorage:FindFirstChild("Fasces")
+			if cuffs then cuffs:Clone().Parent = player.Backpack end
+			if fasces then fasces:Clone().Parent = player.Backpack end
+		end
+
+		if player:GetRankInGroup(ROME_MAIN_GROUP_ID) >= 40 then 
+			local green = ServerStorage:FindFirstChild("Green Umbraculum")
+			local orange = ServerStorage:FindFirstChild("Orange Umbraculum")
+			local blue = ServerStorage:FindFirstChild("Fortnite Glider")
+			if green then green:Clone().Parent = player.Backpack end
+			if orange then orange:Clone().Parent = player.Backpack end
+			if blue then blue:Clone().Parent = player.Backpack end
+		end
+	end
+
+	-- Handle players joining
+	Players.PlayerAdded:Connect(function(player)
+		player.CharacterAdded:Connect(function(character)
+			onCharacterAdded(player, character)
+		end)
+	end)
+
+	-- Catch players who might already be in the game (Studio testing)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Character then
+			task.spawn(onCharacterAdded, player, player.Character)
+		end
+		player.CharacterAdded:Connect(function(character)
+			onCharacterAdded(player, character)
+		end)
+	end
+end
+
+return PlayerSetupServer
+

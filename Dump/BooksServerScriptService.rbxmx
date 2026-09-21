@@ -1,0 +1,1333 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<Meta name="ExplicitAutoJoints">true</Meta>
+	<External>null</External>
+	<External>nil</External>
+	<Item class="Script" referent="RBXFE818ED99EF84DC380B08A35B36C5AA4">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[--!strict
+-- BookSpawner.lua (ServerScriptService)
+-- Purpose:
+--   - Spawn physical book models at "Point" parts under BookSpawnGroups
+--   - Each group can spawn from multiple Trello lists by LIST NAME (AvailableLists StringValue)
+--   - If EnforceMinimumSpawn BoolValue is true, ensure at least 1 of each Trello card exists (as space allows)
+--   - When new cards appear in allowed lists, spawn at free points with chance and a minimum of 1
+--
+-- Performance / rate limit:
+--   - Uses ONLY 1 Trello API call per poll: BoardsAPI.GetCardsOnBoard(BOARD_ID)
+--   - Resolves list name -> list ID lazily and caches it (BoardsAPI.GetListID is called only when needed)
+--   - Avoids repeated GetCardsOnList calls entirely
+
+local ServerStorage = game:GetService("ServerStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local Workspace = game:GetService("Workspace")
+
+local TrelloAPI = require(ServerScriptService:WaitForChild("TrelloAPI"))
+local BoardsAPI = TrelloAPI.BoardsAPI
+
+-- =========================
+-- CONFIG
+-- =========================
+local BOARD_ID = "696f63d2507abe835c9ba5d4"
+
+local SPAWN_FOLDER_NAME = "BookSpawnGroups"
+local TEMPLATES_FOLDER_NAME = "BookTemplates"
+local SPAWN_PART_NAME = "Point"
+
+local GROUP_LISTS_VALUE_NAME = "AvailableLists"         -- StringValue: "Shelf 1, Shelf 2"
+local GROUP_ENFORCE_BOOL_NAME = "EnforceMinimumSpawn"   -- BoolValue
+
+local GROUP_STYLE_VALUE_NAME = "BookStyle"              -- optional StringValue
+local GROUP_ACTION_VALUE_NAME = "ActionText"            -- optional StringValue
+
+local POLL_SECONDS = 30
+local INITIAL_FILL_CHANCE = 0.45
+local NEW_CARD_SPAWN_CHANCE = 0.35
+
+-- Stored on spawned book instance to identify Trello card
+local BOOK_CARD_ID_ATTR = "TrelloCardId"
+
+-- =========================
+-- Helpers
+-- =========================
+local function trim(s: string): string
+	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function splitCSV(s: string): {string}
+	local out = {}
+	for token in string.gmatch(s, "([^,]+)") do
+		token = trim(token)
+		if token ~= "" then
+			out[#out + 1] = token
+		end
+	end
+	return out
+end
+
+local function shuffle<T>(t: {T})
+	for i = #t, 2, -1 do
+		local j = math.random(1, i)
+		t[i], t[j] = t[j], t[i]
+	end
+end
+
+local function getPrimaryPart(inst: Instance): BasePart?
+	if inst:IsA("Model") then
+		return (inst :: Model).PrimaryPart
+	elseif inst:IsA("BasePart") then
+		return inst :: BasePart
+	end
+	return nil
+end
+
+local function ensureStringValue(parent: Instance, name: string, value: string)
+	local sv = parent:FindFirstChild(name)
+	if not sv then
+		sv = Instance.new("StringValue")
+		sv.Name = name
+		sv.Parent = parent
+	end
+	(sv :: StringValue).Value = value
+end
+
+local function getGroupOverride(group: Model, name: string): string?
+	local v = group:FindFirstChild(name)
+	if v and v:IsA("StringValue") and v.Value ~= "" then
+		return v.Value
+	end
+	return nil
+end
+
+local function getGroupBool(group: Model, name: string): boolean
+	local v = group:FindFirstChild(name)
+	return (v ~= nil and v:IsA("BoolValue") and v.Value == true)
+end
+
+-- Point occupancy
+local function getSpawnedBookAtPoint(point: BasePart): Instance?
+	local ov = point:FindFirstChild("SpawnedBook")
+	if ov and ov:IsA("ObjectValue") then
+		return ov.Value
+	end
+	return nil
+end
+
+local function setSpawnedBookAtPoint(point: BasePart, inst: Instance?)
+	local ov = point:FindFirstChild("SpawnedBook")
+	if not ov then
+		ov = Instance.new("ObjectValue")
+		ov.Name = "SpawnedBook"
+		ov.Parent = point
+	end
+	(ov :: ObjectValue).Value = inst
+end
+
+local function collectPoints(group: Model): {BasePart}
+	local pts = {}
+	for _, child in ipairs(group:GetChildren()) do
+		if child:IsA("BasePart") and child.Name == SPAWN_PART_NAME then
+			pts[#pts + 1] = child
+		end
+	end
+	return pts
+end
+
+local function collectFreePoints(group: Model): {BasePart}
+	local free = {}
+	for _, p in ipairs(collectPoints(group)) do
+		if not getSpawnedBookAtPoint(p) then
+			free[#free + 1] = p
+		end
+	end
+	return free
+end
+
+-- =========================
+-- Templates
+-- =========================
+local templatesFolder = ServerStorage:WaitForChild(TEMPLATES_FOLDER_NAME)
+local templates: {Instance} = {}
+
+for _, t in ipairs(templatesFolder:GetChildren()) do
+	if t:IsA("Model") or t:IsA("BasePart") then
+		templates[#templates + 1] = t
+	end
+end
+
+assert(#templates > 0, "BookTemplates must contain at least one Model or BasePart")
+
+local function cloneTemplate(): Instance
+	return templates[math.random(#templates)]:Clone()
+end
+
+-- =========================
+-- Trello cache
+-- =========================
+type Card = { id: string, name: string, idList: string, desc: string }
+
+-- listName -> listId (resolved once per list name)
+local listNameToId: {[string]: string} = {}
+
+-- listId -> set(cardId) from previous poll (new-card detection)
+local lastCardIdsByListId: {[string]: {[string]: boolean}} = {}
+
+-- Current poll snapshot: listId -> cards
+local cardsByListId: {[string]: {Card}} = {}
+
+local function resolveListId(listName: string): string?
+	if listNameToId[listName] then
+		return listNameToId[listName]
+	end
+
+	local id = BoardsAPI.GetListID(BOARD_ID, listName)
+	if not id then
+		warn("[BookSpawner] Trello list not found:", listName)
+		return nil
+	end
+
+	listNameToId[listName] = id
+	return id
+end
+
+local function fetchBoardOnce(): {Card}?
+	local ok, res = pcall(function()
+		return BoardsAPI.GetCardsOnBoard(BOARD_ID)
+	end)
+	if not ok then
+		warn("[BookSpawner] GetCardsOnBoard failed:", res)
+		return nil
+	end
+
+	local raw = res :: {any}
+	local out: {Card} = {}
+
+	for _, c in ipairs(raw) do
+		if c and c.id and c.name and c.idList then
+			out[#out + 1] = {
+				id = tostring(c.id),
+				name = tostring(c.name),
+				idList = tostring(c.idList),
+				desc = tostring(c.desc or ""),
+			}
+		end
+	end
+
+	return out
+end
+
+local function rebuildCardIndex(cards: {Card})
+	cardsByListId = {}
+
+	for _, card in ipairs(cards) do
+		cardsByListId[card.idList] = cardsByListId[card.idList] or {}
+		table.insert(cardsByListId[card.idList], card)
+	end
+end
+
+-- =========================
+-- Group config: list names
+-- =========================
+local function getGroupListNames(group: Model): {string}
+	local listsSV = group:FindFirstChild(GROUP_LISTS_VALUE_NAME)
+	if listsSV and listsSV:IsA("StringValue") and listsSV.Value ~= "" then
+		return splitCSV(listsSV.Value)
+	end
+	-- Backward-compatible fallback
+	return { group.Name }
+end
+
+local function getAllowedListIds(group: Model): {string}
+	local ids: {string} = {}
+	for _, name in ipairs(getGroupListNames(group)) do
+		local id = resolveListId(name)
+		if id then
+			ids[#ids + 1] = id
+		end
+	end
+	return ids
+end
+
+-- =========================
+-- Spawn mechanics
+-- =========================
+local function spawnBook(card: Card, point: BasePart, group: Model, style: string?, action: string?)
+	if getSpawnedBookAtPoint(point) then return end
+
+	local book = cloneTemplate()
+	book.Name = card.name
+	book:SetAttribute(BOOK_CARD_ID_ATTR, card.id)
+
+	-- Metadata for your reader scripts
+	ensureStringValue(book, "BookTitle", card.name)
+	ensureStringValue(book, "BookText", "")
+	if style then ensureStringValue(book, "BookStyle", style) end
+	if action then ensureStringValue(book, "ActionText", action) end
+
+	book.Parent = group
+
+	local base = getPrimaryPart(book)
+	if not base then
+		warn("[BookSpawner] Template missing PrimaryPart/BasePart")
+		book:Destroy()
+		return
+	end
+
+	-- Preserve your orientation logic: align to Point's basis
+	local direction = point.CFrame.RightVector
+	local up = point.CFrame.UpVector
+	local targetCF = CFrame.fromMatrix(point.Position, direction, up)
+	targetCF *= CFrame.Angles(math.rad(-90), 0, 0)
+	targetCF *= CFrame.Angles(0, 0, math.rad(90))
+
+	if book:IsA("Model") then
+		(book :: Model):PivotTo(targetCF)
+	else
+		(base :: BasePart).CFrame = targetCF
+	end
+
+	setSpawnedBookAtPoint(point, book)
+
+	book.AncestryChanged:Connect(function(_, parent)
+		if parent == nil and getSpawnedBookAtPoint(point) == book then
+			setSpawnedBookAtPoint(point, nil)
+		end
+	end)
+end
+
+local function spawnedCardIdSet(group: Model): {[string]: boolean}
+	local set: {[string]: boolean} = {}
+	for _, child in ipairs(group:GetChildren()) do
+		local id = child:GetAttribute(BOOK_CARD_ID_ATTR)
+		if id then set[tostring(id)] = true end
+	end
+	return set
+end
+
+local function cardsForAllowedLists(allowedIds: {string}): {Card}
+	local out: {Card} = {}
+	local seen: {[string]: boolean} = {}
+
+	for _, listId in ipairs(allowedIds) do
+		local bucket = cardsByListId[listId]
+		if bucket then
+			for _, c in ipairs(bucket) do
+				if not seen[c.id] then
+					seen[c.id] = true
+					out[#out + 1] = c
+				end
+			end
+		end
+	end
+
+	return out
+end
+
+-- Enforce 1 of each card if space allows
+local function enforceMinimum(group: Model, allowedIds: {string}, style: string?, action: string?)
+	local free = collectFreePoints(group)
+	if #free == 0 then return end
+
+	local existing = spawnedCardIdSet(group)
+	local allCards = cardsForAllowedLists(allowedIds)
+	shuffle(allCards)
+	shuffle(free)
+
+	for _, card in ipairs(allCards) do
+		if #free == 0 then break end
+		if not existing[card.id] then
+			local p = table.remove(free, 1)
+			spawnBook(card, p, group, style, action)
+			existing[card.id] = true
+		end
+	end
+end
+
+-- Fill ambience for remaining points
+local function fillEmptyPoints(group: Model, allowedIds: {string}, style: string?, action: string?)
+	local pts = collectPoints(group)
+	local pool = cardsForAllowedLists(allowedIds)
+	if #pool == 0 then return end
+
+	shuffle(pool)
+
+	for _, point in ipairs(pts) do
+		if getSpawnedBookAtPoint(point) then continue end
+		if math.random() <= INITIAL_FILL_CHANCE then
+			local card = pool[math.random(#pool)]
+			spawnBook(card, point, group, style, action)
+		end
+	end
+end
+
+-- Detect new cards in allowed lists for this group and spawn:
+-- guarantee at least 1 if any new card exists and any free point exists,
+-- then chance-based for the remainder.
+local function spawnNewCards(group: Model, allowedIds: {string}, style: string?, action: string?)
+	local free = collectFreePoints(group)
+	if #free == 0 then return end
+
+	local newCards: {Card} = {}
+
+	for _, listId in ipairs(allowedIds) do
+		local lastSet = lastCardIdsByListId[listId]
+		local nowBucket = cardsByListId[listId]
+		if not nowBucket then continue end
+		if not lastSet then
+			-- If we have no baseline for this list, do not treat all as "new".
+			continue
+		end
+
+		for _, card in ipairs(nowBucket) do
+			if not lastSet[card.id] then
+				newCards[#newCards + 1] = card
+			end
+		end
+	end
+
+	if #newCards == 0 then return end
+
+	shuffle(newCards)
+	shuffle(free)
+
+	-- Minimum 1
+	local first = table.remove(newCards, 1)
+	local p0 = table.remove(free, 1)
+	spawnBook(first, p0, group, style, action)
+
+	-- Chance for remaining
+	for _, card in ipairs(newCards) do
+		if #free == 0 then break end
+		if math.random() <= NEW_CARD_SPAWN_CHANCE then
+			local p = table.remove(free, 1)
+			spawnBook(card, p, group, style, action)
+		end
+	end
+end
+
+-- Snapshot listId -> set(cardId) for new-card detection
+local function snapshotLists(listIds: {string})
+	for _, listId in ipairs(listIds) do
+		local set: {[string]: boolean} = {}
+		local bucket = cardsByListId[listId]
+		if bucket then
+			for _, card in ipairs(bucket) do
+				set[card.id] = true
+			end
+		end
+		lastCardIdsByListId[listId] = set
+	end
+end
+
+-- =========================
+-- Main loop
+-- =========================
+local spawnFolder = Workspace:WaitForChild(SPAWN_FOLDER_NAME)
+
+local function gatherAllNeededListIds(): {string}
+	local set: {[string]: boolean} = {}
+	local ids: {string} = {}
+
+	for _, group in ipairs(spawnFolder:GetChildren()) do
+		if not group:IsA("Model") then continue end
+		for _, listId in ipairs(getAllowedListIds(group)) do
+			if not set[listId] then
+				set[listId] = true
+				ids[#ids + 1] = listId
+			end
+		end
+	end
+
+	return ids
+end
+
+local function initialSpawn()
+	-- Build cache snapshot once
+	local cards = fetchBoardOnce()
+	if not cards then return end
+	rebuildCardIndex(cards)
+
+	local allListIds = gatherAllNeededListIds()
+	snapshotLists(allListIds) -- baseline, avoid treating everything as "new" on startup
+
+	for _, group in ipairs(spawnFolder:GetChildren()) do
+		if not group:IsA("Model") then continue end
+
+		local allowedIds = getAllowedListIds(group)
+		local style = getGroupOverride(group, GROUP_STYLE_VALUE_NAME)
+		local action = getGroupOverride(group, GROUP_ACTION_VALUE_NAME)
+
+		if getGroupBool(group, GROUP_ENFORCE_BOOL_NAME) then
+			enforceMinimum(group, allowedIds, style, action)
+		end
+
+		fillEmptyPoints(group, allowedIds, style, action)
+	end
+end
+
+local function pollUpdate()
+	local cards = fetchBoardOnce()
+	if not cards then return end
+	rebuildCardIndex(cards)
+
+	for _, group in ipairs(spawnFolder:GetChildren()) do
+		if not group:IsA("Model") then continue end
+
+		local allowedIds = getAllowedListIds(group)
+		local style = getGroupOverride(group, GROUP_STYLE_VALUE_NAME)
+		local action = getGroupOverride(group, GROUP_ACTION_VALUE_NAME)
+
+		spawnNewCards(group, allowedIds, style, action)
+
+		if getGroupBool(group, GROUP_ENFORCE_BOOL_NAME) then
+			enforceMinimum(group, allowedIds, style, action)
+		end
+	end
+
+	-- Update baseline after processing
+	local allListIds = gatherAllNeededListIds()
+	snapshotLists(allListIds)
+end
+
+initialSpawn()
+
+task.spawn(function()
+	while true do
+		task.wait(POLL_SECONDS)
+		pollUpdate()
+	end
+end)
+]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{48F6DB6B-A2C4-41D4-B021-0A2BB13643F2}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">BookSpawner</string>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<Item class="Script" referent="RBXE6943C0F0FB448149787AFAD81BCF46F">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local TrelloAPI = require(ServerScriptService:WaitForChild("TrelloAPI"))
+local BookOpenEvent = ReplicatedStorage:WaitForChild("ReadBook") :: RemoteEvent
+
+-- =========================
+-- CONFIG
+-- =========================
+local BOARD_ID = "696f63d2507abe835c9ba5d4"
+local POLL_SECONDS = 30
+local CHARS_PER_PAGE = 1500
+local DEFAULT_STYLE = "Parchment"
+
+local BOUND_ATTR = "BookBound"
+local CARD_ID_ATTR = "TrelloCardId"
+
+-- =========================
+-- Markdown
+-- =========================
+local function escapeRichText(s: string): string
+	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function markdownToRichText(markdown: string): string
+	local text = escapeRichText(markdown):gsub("\r\n", "\n")
+
+	text = text:gsub("^### (.-)\n", "<b><font size='38'>%1</font></b>\n")
+	text = text:gsub("^## (.-)\n", "<b><font size='42'>%1</font></b>\n")
+	text = text:gsub("^# (.-)\n", "<b><font size='48'>%1</font></b>\n")
+	text = text:gsub("\n### (.-)\n", "\n<b><font size='38'>%1</font></b>\n")
+	text = text:gsub("\n## (.-)\n", "\n<b><font size='42'>%1</font></b>\n")
+	text = text:gsub("\n# (.-)\n", "\n<b><font size='48'>%1</font></b>\n")
+
+	text = text:gsub("%*%*%*(.-)%*%*%*", "<b><i>%1</i></b>")
+	text = text:gsub("%*%*(.-)%*%*", "<b>%1</b>")
+
+	text = text:gsub("(%W)_(.-)_(%W)", "%1<i>%2</i>%3")
+	text = text:gsub("^_(.-)_(%W)", "<i>%1</i>%2")
+	text = text:gsub("(%W)_(.-)_$", "%1<i>%2</i>")
+
+	text = text:gsub("\n%-%-%-\n", "\n──────────────────────────\n")
+
+	return text
+end
+
+-- =========================
+-- Pagination
+-- =========================
+local function isInsideTag(chunk: string): boolean
+	local lt = select(2, chunk:gsub("<", ""))
+	local gt = select(2, chunk:gsub(">", ""))
+	return lt > gt
+end
+
+local function findNiceCut(text: string, startIndex: number, maxLen: number): number
+	local n = #text
+	local hardEnd = math.min(startIndex + maxLen - 1, n)
+	if hardEnd >= n then return n end
+
+	local searchStart = math.max(startIndex, hardEnd - 200)
+	local window = text:sub(searchStart, hardEnd)
+
+	local lastNL = window:match(".*()\n")
+	if lastNL then return searchStart + lastNL - 1 end
+
+	local lastSpace = window:match(".*() ")
+	if lastSpace then return searchStart + lastSpace - 1 end
+
+	return hardEnd
+end
+
+local function paginateRichText(rich: string): {string}
+	if #rich == 0 then return { "This book is empty." } end
+
+	local pages = {}
+	local i = 1
+
+	while i <= #rich do
+		local cut = findNiceCut(rich, i, CHARS_PER_PAGE)
+		local chunk = rich:sub(i, cut)
+
+		while #chunk > 0 and isInsideTag(chunk) do
+			cut -= 1
+			chunk = rich:sub(i, cut)
+		end
+
+		if #chunk == 0 then
+			cut = math.min(i + CHARS_PER_PAGE - 1, #rich)
+			chunk = rich:sub(i, cut)
+		end
+
+		pages[#pages + 1] = chunk
+		i = cut + 1
+	end
+
+	return pages
+end
+
+-- =========================
+-- Trello cache
+-- =========================
+type CardCache = { name: string, desc: string }
+local cardByName: {[string]: CardCache} = {}
+
+-- =========================
+-- Book binding
+-- =========================
+local function resolveStyle(inst: Instance): string
+	local v = inst:FindFirstChild("BookStyle")
+	if v and v:IsA("StringValue") and v.Value ~= "" then
+		return v.Value
+	end
+	return DEFAULT_STYLE
+end
+
+local function getPrompt(inst: Instance): ProximityPrompt?
+	if inst:IsA("Model") and inst.PrimaryPart then
+		return inst.PrimaryPart:FindFirstChildOfClass("ProximityPrompt")
+	elseif inst:IsA("BasePart") then
+		return inst:FindFirstChildOfClass("ProximityPrompt")
+	end
+	return nil
+end
+
+local function getOrCreateClickDetector(inst: Instance): ClickDetector?
+	local part = inst:IsA("Model") and inst.PrimaryPart or inst:IsA("BasePart") and inst
+	if not part then return nil end
+
+	local cd = part:FindFirstChildOfClass("ClickDetector")
+	if not cd then
+		cd = Instance.new("ClickDetector")
+		cd.MaxActivationDistance = 12
+		cd.Parent = part
+	end
+	return cd
+end
+
+local function bindBook(inst: Instance)
+	if not (inst:IsA("Model") or inst:IsA("BasePart")) then return end
+
+	local titleValue = inst:FindFirstChild("BookTitle")
+	local textValue = inst:FindFirstChild("BookText")
+	if not (titleValue and titleValue:IsA("StringValue") and textValue and textValue:IsA("StringValue")) then
+		return
+	end
+
+	local prompt = getPrompt(inst)
+	if prompt then
+		if prompt:GetAttribute(BOUND_ATTR) then return end
+		prompt:SetAttribute(BOUND_ATTR, true)
+	else
+		local cd = getOrCreateClickDetector(inst)
+		if not cd or cd:GetAttribute(BOUND_ATTR) then return end
+		cd:SetAttribute(BOUND_ATTR, true)
+	end
+
+	local style = resolveStyle(inst)
+
+	local function openForPlayer(player: Player)
+		local cache = cardByName[inst.Name]
+		if not cache then
+			BookOpenEvent:FireClient(player, inst.Name, { "This book has no matching Trello card yet." }, style)
+			return
+		end
+
+		local rich = markdownToRichText(cache.desc)
+		local pages = paginateRichText(rich)
+
+		BookOpenEvent:FireClient(player, cache.name, pages, style)
+	end
+
+	if prompt then
+		prompt.Triggered:Connect(openForPlayer)
+	else
+		local cd = getOrCreateClickDetector(inst)
+		if cd then
+			cd.MouseClick:Connect(openForPlayer)
+		end
+	end
+end
+
+-- =========================
+-- Trello refresh
+-- =========================
+local function refreshTrello()
+	local ok, cards = pcall(function()
+		return TrelloAPI.BoardsAPI.GetCardsOnBoard(BOARD_ID)
+	end)
+	if not ok then
+		warn("[TrelloBookImport] Trello refresh failed")
+		return
+	end
+
+	for _, c in ipairs(cards :: {any}) do
+		if c and c.name then
+			local desc = tostring(c.desc or "")
+			local prev = cardByName[c.name]
+			if not prev or prev.desc ~= desc then
+				cardByName[c.name] = { name = tostring(c.name), desc = desc }
+			end
+		end
+	end
+end
+
+-- =========================
+-- Startup
+-- =========================
+for _, inst in ipairs(workspace:GetDescendants()) do
+	if inst:FindFirstChild("BookTitle") and inst:FindFirstChild("BookText") then
+		bindBook(inst)
+	end
+end
+
+workspace.DescendantAdded:Connect(function(inst)
+	if inst:FindFirstChild("BookTitle") and inst:FindFirstChild("BookText") then
+		bindBook(inst)
+	end
+end)
+
+refreshTrello()
+
+task.spawn(function()
+	while true do
+		task.wait(POLL_SECONDS)
+		refreshTrello()
+	end
+end)
+]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{DBD4B184-F7DF-4BCE-9CC1-144DFA8943C9}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">TrelloBookImport</string>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<Item class="ModuleScript" referent="RBX05151A315BBC46BF8659197DA1B4E8F9">
+		<Properties>
+			<Content name="LinkedSource"><null></null></Content>
+			<ProtectedString name="Source"><![CDATA[--[[
+   ___                                  _   _       ____                          _                     
+  / _ \   _   _    __ _    ___   _ __  (_) | |_    / ___|    ___   _ __  __   __ (_)   ___    ___   ___ 
+ | | | | | | | |  / _` |  / _ \ | '__| | | | __|   \___ \   / _ \ | '__| \ \ / / | |  / __|  / _ \ / __|
+ | |_| | | |_| | | (_| | |  __/ | |    | | | |_     ___) | |  __/ | |     \ V /  | | | (__  |  __/ \__ \
+  \__\_\  \__,_|  \__,_|  \___| |_|    |_|  \__|   |____/   \___| |_|      \_/   |_|  \___|  \___| |___/
+  
+  Need Help With Documention or Script? Join Our Comunity: https://discord.gg/3m5m6TaC6g or contact us on our Dev Forum post  
+  
+  TrelloApiModule: Writted By InceptionStrange(@Sonostrano20) & JustFury (@FuryX547)
+  Dev Forum Post: https://devforum.roblox.com/t/1641593
+  Documentation: https://inceptionstrange.gitbook.io/trelloapi/
+  
+  
+--]]
+
+-- // Var
+local TrelloAPI = {
+	BoardsAPI = require(script:WaitForChild("BoardsAPI")),
+	CardsAPI = require(script:WaitForChild("CardsAPI")),
+	CommentsAPI = require(script:WaitForChild("CommentsAPI"))
+}
+
+
+-- // Security
+if not script:IsDescendantOf(game.ServerScriptService) then
+	warn("[SERVER] It is highly recommended to put the script inside ServerScriptService, Exploiters could steal your Token and ApiKey if this module is visible on Client.")
+end
+
+
+return TrelloAPI
+]]></ProtectedString>
+			<string name="ScriptGuid">{DFE2262D-15D6-41CE-A1FD-86F4C1EE6ED2}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">TrelloAPI</string>
+			<int64 name="SourceAssetId">8624519182</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+		<Item class="ModuleScript" referent="RBX3E354AF3A61742D78E75F31FDA40839A">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[-- // Services
+local HttpService = game:GetService("HttpService")
+
+-- // Var
+local BoardsAPI = {}
+local Response
+
+local Settings = script.Parent:WaitForChild("Settings")
+local TrelloAPIKey = Settings:WaitForChild("TrelloKey").Value
+local TrelloToken = Settings:WaitForChild("TrelloToken").Value
+
+
+function BoardsAPI.GetBoardInfo(BoardId: string)
+	if not BoardId then
+		warn("[SERVER] BoardsAPI • [GetBoardInfo] : BoardId is missing.")
+		return false
+	end
+	
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/boards/" .. BoardId .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+	
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [GetBoardInfo] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+function BoardsAPI.GetCardsOnBoard(BoardId: string)
+	if not BoardId then
+		warn("[SERVER] BoardsAPI • [GetCardsOnBoard] : BoardId is missing.")
+		return false
+	end
+
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/boards/" .. BoardId .. "/cards" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [GetCardsOnBoard] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+
+function BoardsAPI.GetLabelsOnBoard(BoardId: string)
+	if not BoardId then
+		warn("[SERVER] BoardsAPI • [GetLabelsOnBoard] : BoardId is missing.")
+		return false
+	end
+
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/boards/" .. BoardId .. "/labels" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [GetLabelsOnBoard] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+
+function BoardsAPI.GetCardOnBoard(BoardId: string, CardName: string)
+	if not BoardId then
+		warn("[SERVER] BoardsAPI • [GetCardOnBoard] : BoardId is missing.")
+		return false
+	end
+	
+	local CardID
+	local Cards = BoardsAPI.GetCardsOnBoard(BoardId)
+	
+	if not Cards then
+		warn("[SERVER] BoardsAPI • [GetListID] : Something went wrong try to check if BoardID is correct.")
+		return false
+	end
+
+	
+	for _,Data in pairs(Cards) do
+		if CardName == Data.name then
+			CardID = Data.id
+			
+			local Succ, Err = pcall(function()
+				Response = HttpService:GetAsync("https://api.trello.com/1/boards/" .. BoardId .. "/cards/" .. CardID .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+			end)
+
+			if not Succ then
+				warn("[SERVER] BoardsAPI • [GetCardOnBoard] : ", Err)
+				return false
+			else
+				Response = HttpService:JSONDecode(Response)
+				return Response
+			end
+		else
+			warn("[SERVER] BoardsAPI • [GetCardOnBoard] : Card Not Found.")
+			return false
+		end	
+	end	
+end
+
+
+function BoardsAPI.GetBoardID(Name: string)
+	if not Name then
+		warn("[SERVER] BoardsAPI • [GetBoardID] : Name is missing.")
+		return false
+	end
+	
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/members/me/boards" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+
+	for _,Data in pairs(HttpService:JSONDecode(Response)) do
+		if Name == Data.name then
+			return Data.id
+		end
+	end
+	warn("[SERVER] BoardsAPI • [GetBoardID] : Name not found.")
+	return false
+end
+
+
+function BoardsAPI.GetListsOnBoard(BoardId: string)
+	if not BoardId then
+		warn("[SERVER] BoardsAPI • [GetBoardID] : BoardId is missing.")
+		return false
+	end
+
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/boards/" .. BoardId .. "/lists?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+	
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [GetListsOnBoard] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+function BoardsAPI.GetListID(BoardId, Name)
+	if not BoardId or not Name then
+		warn("[SERVER] BoardsAPI • [GetListID] : Required Argoment is missing (BoardId, Name).")
+		return false
+	end
+	
+	local Lists = BoardsAPI.GetListsOnBoard(BoardId)
+	
+	if not Lists then
+		warn("[SERVER] BoardsAPI • [GetListID] : Something went wrong try to check if BoardID is correct.")
+		return false
+	end
+	
+	for _,DataList in pairs(Lists) do
+		if Name == DataList.name then
+			return DataList.id
+		end
+	end
+	
+	warn("[SERVER] BoardsAPI • [GetListID] : List not found.")
+	return false
+end
+
+
+
+
+function BoardsAPI.CreateListOnBoard(BoardId: string, Name: string)
+	if not BoardId then
+		return warn("[SERVER] BoardsAPI • [CreateListOnBoard] : BoardId is missing.")
+	end
+	
+	if not Name then
+		return warn("[SERVER] BoardsAPI • [CreateListOnBoard] : Name is missing.")
+	end
+	
+	local Succ, Err = pcall(function()
+		Response = HttpService:PostAsync("https://api.trello.com/1/boards/" .. BoardId .. "/lists" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken, HttpService:JSONEncode({name = Name, id = BoardId}))
+	end)
+	
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [CreateListOnBoard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+
+function BoardsAPI.CreateBoard(Name: string)
+	if not Name then
+		return warn("[SERVER] CreateBoard • [CreateListOnBoard] : Name is missing.")
+	end
+
+	local Succ, Err = pcall(function()
+		Response = HttpService:PostAsync("https://api.trello.com/1/boards/" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken, HttpService:JSONEncode({name = Name}))
+	end)
+
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [CreateBoard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+
+
+
+return BoardsAPI
+]]></ProtectedString>
+				<string name="ScriptGuid">{975218B9-6623-49A4-B7E0-71A3A27DFD0E}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">BoardsAPI</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX49C9ADE688B548FCA18124E884E32EAD">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[-- // Services
+local HttpService = game:GetService("HttpService")
+
+-- // Var
+local CardsAPI = {}
+local Response
+
+local Settings = script.Parent:WaitForChild("Settings")
+local TrelloAPIKey = Settings:WaitForChild("TrelloKey").Value
+local TrelloToken = Settings:WaitForChild("TrelloToken").Value
+
+
+function CardsAPI.GetCardsOnList(ListId: string)
+	if not ListId then
+		warn("[SERVER] CardsAPI • [GetCardsOnList] : ListId is missing.")
+		return false
+	end
+
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/lists/" .. ListId .. "/cards?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+
+	if not Succ then
+		warn("[SERVER] BoardsAPI • [GetCardsOnList] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+
+function CardsAPI.GetCardOnList(ListId: string, Name: string)
+	if not ListId or not Name then
+		warn("[SERVER] CardsAPI • [GetCardOnList] : Required Argoment is missing (ListId, Name).")
+		return false
+	end
+
+	local Cards = CardsAPI.GetCardsOnList(ListId)	
+
+	if not Cards then
+		warn("[SERVER] CardsAPI • [GetCardOnList] : Something Went wrong, try check your ListId.")
+		return false
+	end
+
+	for _,Data in pairs(Cards) do
+		if Name == Data.name then
+			return Data.id
+		end
+	end
+
+	warn("[SERVER] BoardsAPI • [GetCardOnList] : Card Not Found")
+	return false
+end
+
+
+function CardsAPI.CreateCard(Name: string, ListId: string, BoardOptionalData)
+	if not Name or not ListId then
+		warn("[SERVER] CardsAPI • [CreateCard] : Required Argoment is missing (Name, ListId).")
+		return false
+	end
+	
+	if not BoardOptionalData then
+		BoardOptionalData = {}
+	end
+	
+	local DataToSend = {["Description"] = BoardOptionalData.Description or nil ,["idLabels"] = BoardOptionalData.idLabels or nil,["AttachmentLink"] = BoardOptionalData.AttachmentLink or nil}
+	
+	if not BoardOptionalData.Description then
+		DataToSend.Description = ""
+	end
+
+	if not BoardOptionalData.idLabels then
+		DataToSend.idLabels = {}
+	end
+	
+	if not BoardOptionalData.AttachmentLink then
+		DataToSend.AttachmentLink = ""
+	end
+
+
+	local Succ, Err = pcall(function()
+		HttpService:PostAsync("https://api.trello.com/1/cards" .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken, HttpService:JSONEncode({name = Name, desc = DataToSend.Description, idList = ListId, idLabels = DataToSend.idLabels,urlSource = DataToSend.AttachmentLink}))
+	end)
+
+	if not Succ then
+		warn("[SERVER] CardsAPI • [CreateCard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+
+function CardsAPI.UpdateCard(CardId: string, BoardOptionalData)
+	if not CardId then
+		warn("[SERVER] CardsAPI • [UpdateCard] : CardId is missing.")
+		return false
+	end
+	
+	if not BoardOptionalData then
+		BoardOptionalData = {}
+	end
+	
+	local DataToSend = {["name"] = BoardOptionalData.Name or nil ,["desc"] = BoardOptionalData.Description or nil,["closed"] = BoardOptionalData.Closed or nil, ["idLabels"] = BoardOptionalData.idLabels or nil, ['idList'] = BoardOptionalData.idList}
+
+	local Succ, Err = pcall(function()
+		local res = HttpService:RequestAsync({
+			Url = "https://api.trello.com/1/cards/" .. CardId .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken,
+			Method = "PUT",
+			Headers = {["Content-Type"] = "application/json"},
+			Body = HttpService:JSONEncode(DataToSend)
+		})
+	end)
+
+	if not Succ then
+		warn("[SERVER] CardsAPI • [UpdateCard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+function CardsAPI.DeleteCard(CardId)
+	if not CardId then
+		warn("[SERVER] CardsAPI • [DeleteCard] : CardId is missing.")
+		return false
+	end
+
+	local Succ, Err = pcall(function()
+		HttpService:RequestAsync({
+			Url = "https://api.trello.com/1/cards/" .. CardId .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken,
+			Method = "DELETE",
+		})
+	end)
+
+	if not Succ then
+		warn("[SERVER] CardsAPI • [DeleteCard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+
+function CardsAPI.GetAttachmentsOnCard(CardId: string)
+	if not CardId then
+		warn("[SERVER] CardsAPI • [GetAttachmentsOnCard] : CardId is missing.")
+		return false
+	end
+	
+	local Succ, Err = pcall(function()
+		Response = HttpService:GetAsync("https://api.trello.com/1/cards/" .. CardId .. "/attachments?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken)
+	end)
+	
+	if not Succ then
+		warn("[SERVER] CardsAPI • [GetAttachmentsOnCard] : ", Err)
+		return false
+	else
+		Response = HttpService:JSONDecode(Response)
+		return Response
+	end
+end
+
+
+function CardsAPI.CreateAttachmentOnCard(CardId: string,AttachmentUrl: string)
+	if not CardId or not AttachmentUrl  then
+		warn("[SERVER] CardsAPI • [GetAttachmentsOnCard] : CardId or AttachmentUrl is missing.")
+		return false
+	end
+	
+	local Succ, Err = pcall(function()
+		HttpService:PostAsync("https://api.trello.com/1/cards/" .. CardId .. "/attachments?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken, HttpService:JSONEncode({id = CardId, url = AttachmentUrl}))
+	end)
+
+	if not Succ then
+		warn("[SERVER] CardsAPI • [CreateAttachmentOnCard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+function CardsAPI.DeleteAttachmentOnCard(CardId: string, Attachmentid: string)
+	if not CardId or not Attachmentid  then
+		warn("[SERVER] CardsAPI • [DeleteAttachmentOnCard] : CardId or Attachmentid is missing.")
+		return false
+	end
+	
+	local Succ, Err = pcall(function()
+		HttpService:RequestAsync({
+			Url = "https://api.trello.com/1/cards/" .. CardId .. "/attachments/" .. Attachmentid .. "?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken,
+			Method = "DELETE",
+		})
+	end)
+	
+	if not Succ then
+		warn("[SERVER] CardsAPI • [DeleteAttachmentOnCard] : ", Err)
+		return false
+	else
+		return true
+	end
+end
+
+
+return CardsAPI
+]]></ProtectedString>
+				<string name="ScriptGuid">{2C2DFD2B-C923-4960-A233-21BC5EB543C0}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">CardsAPI</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBXAA0A8AEAEDFF48F89531CD518F4EFCC3">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[-- // Services
+local HttpService = game:GetService("HttpService")
+
+-- // Var
+local CommentsAPI = {}
+local Response
+
+local Settings = script.Parent:WaitForChild("Settings")
+local TrelloAPIKey = Settings:WaitForChild("TrelloKey").Value
+local TrelloToken = Settings:WaitForChild("TrelloToken").Value
+
+
+function CommentsAPI.CreateComment(CardId,Text)
+	if not CardId or not Text then
+		warn("[SERVER] CommentsAPI • [CreateComment] : Required Argoment is missing (CardId, Text).")
+		return false
+	end
+	
+
+	local Succ, Err = pcall(function()
+		HttpService:PostAsync("https://api.trello.com/1/cards/" .. CardId .. "/actions/comments?key=" .. TrelloAPIKey .. "&token=" .. TrelloToken, HttpService:JSONEncode({text  = Text}))
+	end)
+	
+	if not Succ then
+		warn("[SERVER] CommentsAPI • [CreateComment] : ", Err)
+		return false
+	else
+		return true
+	end
+	
+
+end
+
+
+
+
+return CommentsAPI
+]]></ProtectedString>
+				<string name="ScriptGuid">{FBB13A46-00A7-4C1B-850C-8E91ACFA3C03}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">CommentsAPI</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="Configuration" referent="RBX08E8A3E7BA33474780EA15EC1FBD79BC">
+			<Properties>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Settings</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+			<Item class="StringValue" referent="RBXEAAF76010CAB4519A3F9ECC72061D758">
+				<Properties>
+					<string name="Value">6130832c3e2e1c4aacbdf808fd1332d7</string>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">TrelloKey</string>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+			<Item class="StringValue" referent="RBXA93F865054DA44D08F8968DBB0D4828B">
+				<Properties>
+					<string name="Value">ATTAdb6546368157193a89622c6241c81dd6b15d900861be7f81b7b63f52bdc270dbD8037C9F</string>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">TrelloToken</string>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+		</Item>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="></SharedString>
+	</SharedStrings>
+</roblox>

@@ -1,0 +1,150 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<Meta name="ExplicitAutoJoints">true</Meta>
+	<External>null</External>
+	<External>nil</External>
+	<Item class="Script" referent="RBX07AC7991718D4B2791CF26E3E5B17416">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[romeID = 33154360
+
+game.Workspace.ChildAdded:connect(function(plr)
+	local name = plr.Name
+	local player = game.Players:FindFirstChild(plr.Name)
+	if player ~= nil then
+		player.CanLoadCharacterAppearance = true
+		plr.Humanoid.DisplayDistanceType = "None"
+
+		if player:IsInGroup(romeID) then
+			local tag = game.ReplicatedStorage:WaitForChild("NameTag"):Clone()
+			tag.GroupRank.Text = "ROMA"
+			tag.GroupRank.TextColor3 = Color3.fromRGB(196, 40, 28)
+			local tagset = false
+
+			-- BASE ROME
+			if not tagset then
+				local role = player:GetRoleInGroup(romeID)
+				tag.Parent = plr:WaitForChild("Head")
+				tag.UserName.Text = name .. " | " .. role
+			end
+		else
+			local tag = game.ReplicatedStorage:WaitForChild("NameTag"):Clone()
+			tag.GroupRank.Text = ""
+			tag.Parent = plr:WaitForChild("Head")
+			tag.UserName.Text = name .. " | Visitor"
+		end
+	end
+end)]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{4B3D8073-9E51-4DE7-9348-FB1CAD87170F}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">NameTags</string>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<Item class="Script" referent="RBXFF9F187237034BA78662235826591333">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[local lictors = 33206721
+local rome = 32324400-- put ur group id here
+local cuffs = game.ServerStorage['Cuffs [Drag]']
+local green = game.ServerStorage['Green Umbraculum']
+local blue = game.ServerStorage['Fortnite Glider']
+local orange = game.ServerStorage['Orange Umbraculum']
+local fasces = game.ServerStorage['Fasces']-- put the tool here
+function onPlayerSpawned(player)
+	if player:IsIngroup(lictors) then 
+		cuffs:Clone().Parent = player.Backpack
+		fasces:Clone().Parent = player.Backpack
+	end
+	if player:IsIngroup(rome) then 
+		green:Clone().Parent = player.Backpack
+		orange:Clone().Parent = player.Backpack
+		blue:Clone().Parent = player.Backpack
+	end
+end
+
+game.Players.PlayerAdded:connect(function(player)
+  player.CharacterAdded:connect(function()
+    onPlayerSpawned(player)
+  end)
+end)
+
+function onPlayerSpawned(player)
+  if player:GetRankInGroup(lictors) >= 25 then -- lictors -- put the rank id of the rank u want to have the tool
+	cuffs:Clone().Parent = player.Backpack
+	fasces:Clone().Parent = player.Backpack
+  end
+  if player:GetRankInGroup(rome) >= 40 then -- lictors -- put the rank id of the rank u want to have the tool
+	green:Clone().Parent = player.Backpack
+	orange:Clone().Parent = player.Backpack
+	blue:Clone().Parent = player.Backpack
+  end
+end
+
+-- Made by GamerOfYouTube5579 ;)]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{4962A34B-177B-4333-ACA5-44BCC990AA3B}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">Group Rank Only Tool</string>
+			<int64 name="SourceAssetId">5026630770</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<Item class="Script" referent="RBX7C18382C5E90499DB19C40DAE3EBF74C">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[game.Players.PlayerAdded:Connect(function(p)
+	p.CharacterAdded:Connect(function(char)
+		local humanoidDescription = game.Players:GetHumanoidDescriptionFromUserId(p.UserId)
+
+		-- Default R15 proportions (applied dynamically)
+		humanoidDescription.HeightScale     = 1
+		humanoidDescription.WidthScale      = 1
+		humanoidDescription.DepthScale      = 1
+		humanoidDescription.HeadScale       = 1
+		humanoidDescription.BodyTypeScale   = 0
+		humanoidDescription.ProportionScale = 0.5  -- 0 = blocky, 0.5 = default Roblox R15
+
+		if script:GetAttribute("force_AERO15") == true then
+			humanoidDescription.Head     = 0
+			humanoidDescription.Torso    = 0
+			humanoidDescription.RightLeg = 0
+			humanoidDescription.LeftLeg  = 0
+			humanoidDescription.RightArm = 0
+			humanoidDescription.LeftArm  = 0
+		end
+
+		local hum = char:WaitForChild("Humanoid", 3.1144)
+		hum:ApplyDescription(humanoidDescription)
+
+		if game.StarterPlayer.CharacterUseJumpPower then
+			hum.JumpPower = game.StarterPlayer.CharacterJumpPower
+		else
+			hum.JumpHeight = game.StarterPlayer.CharacterJumpHeight
+		end
+	end)
+end)
+]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{663A8CD2-DF21-4FA6-B0FB-9D3F65D42A4B}</string>
+			<BinaryString name="AttributesSerialize"><![CDATA[BAAAAAwAAABkYW1hZ2VIZWlnaHQGAAAAAAAAIEALAAAAZmFsbF9kYW1hZ2UDAAwAAABmb3Jj
+ZV9BRVJPMTUDAAwAAABsZXRoYWxIZWlnaHQGAAAAAAAASEA=]]></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">AERO15_core</string>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="></SharedString>
+	</SharedStrings>
+</roblox>

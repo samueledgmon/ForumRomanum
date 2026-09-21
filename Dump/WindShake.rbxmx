@@ -1,0 +1,766 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<Meta name="ExplicitAutoJoints">true</Meta>
+	<External>null</External>
+	<External>nil</External>
+	<Item class="ModuleScript" referent="RBXD9C64A9A531B4D5080B65BA1AF7BACB3">
+		<Properties>
+			<Content name="LinkedSource"><null></null></Content>
+			<ProtectedString name="Source"><![CDATA[--[=[
+
+WindShake- High performance wind effect for leaves and foliage
+by: boatbomber, CloneTrooper1019
+
+Docs: https://devforum.roblox.com/t/wind-shake-high-performance-wind-effect-for-leaves-and-foliage/1039806/1
+
+--]=]
+
+local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+local Settings = require(script.Settings)
+local VectorMap = require(script.VectorMap)
+
+local COLLECTION_TAG = "WindShake" -- The CollectionService tag to be watched and mounted automatically
+
+-- Use the script's attributes as the default settings.
+-- The table provided is a fallback if the attributes
+-- are undefined or using the wrong value types.
+
+local FALLBACK_SETTINGS = {
+	WindDirection = Vector3.new(0.5, 0, 0.5),
+	WindSpeed = 10,
+	WindPower = 0.3,
+}
+
+-----------------------------------------------------------------------------------------------------------------
+
+local ObjectShakeAddedEvent = Instance.new("BindableEvent")
+local ObjectShakeRemovedEvent = Instance.new("BindableEvent")
+local ObjectShakeUpdatedEvent = Instance.new("BindableEvent")
+local PausedEvent = Instance.new("BindableEvent")
+local ResumedEvent = Instance.new("BindableEvent")
+
+local WindShake = {
+	RenderDistance = 150,
+	MaxRefreshRate = 1 / 60,
+	SharedSettings = Settings.new(script),
+
+	ObjectMetadata = {},
+	VectorMap = VectorMap.new(),
+
+	Handled = 0,
+	Active = 0,
+
+	_partList = table.create(500),
+	_cframeList = table.create(500),
+
+	ObjectShakeAdded = ObjectShakeAddedEvent.Event,
+	ObjectShakeRemoved = ObjectShakeRemovedEvent.Event,
+	ObjectShakeUpdated = ObjectShakeUpdatedEvent.Event,
+	Paused = PausedEvent.Event,
+	Resumed = ResumedEvent.Event,
+}
+
+export type WindShakeSettings = {
+	WindDirection: Vector3?,
+	WindSpeed: number?,
+	WindPower: number?,
+}
+
+function WindShake:Connect(funcName: string, event: RBXScriptSignal): RBXScriptConnection
+	local callback = self[funcName]
+	assert(typeof(callback) == "function", "Unknown function: " .. funcName)
+
+	return event:Connect(function(...)
+		return callback(self, ...)
+	end)
+end
+
+function WindShake:AddObjectShake(object: BasePart | Bone, settingsTable: WindShakeSettings?)
+	if typeof(object) ~= "Instance" then
+		return
+	end
+
+	if not (object:IsA("BasePart") or object:IsA("Bone")) then
+		return
+	end
+
+	local metadata = self.ObjectMetadata
+
+	if metadata[object] then
+		return
+	else
+		self.Handled += 1
+	end
+
+	metadata[object] = {
+		ChunkKey = self.VectorMap:AddObject(
+			if object:IsA("Bone") then object.WorldPosition else object.Position,
+			object
+		),
+		Settings = Settings.new(object),
+
+		Seed = math.random(5000) * 0.32,
+		Origin = if object:IsA("Bone") then object.WorldCFrame else object.CFrame,
+		LastUpdate = os.clock(),
+	}
+
+	if settingsTable then
+		self:UpdateObjectSettings(object, settingsTable)
+	end
+
+	ObjectShakeAddedEvent:Fire(object)
+end
+
+function WindShake:RemoveObjectShake(object: BasePart | Bone)
+	if typeof(object) ~= "Instance" then
+		return
+	end
+
+	local metadata = self.ObjectMetadata
+	local objMeta = metadata[object]
+
+	if objMeta then
+		self.Handled -= 1
+		metadata[object] = nil
+		objMeta.Settings:Destroy()
+		self.VectorMap:RemoveObject(objMeta.ChunkKey, object)
+
+		if object:IsA("BasePart") then
+			object.CFrame = objMeta.Origin
+		elseif object:IsA("Bone") then
+			object.WorldCFrame = objMeta.Origin
+		end
+	end
+
+	ObjectShakeRemovedEvent:Fire(object)
+end
+
+function WindShake:Update(deltaTime: number)
+	debug.profilebegin("WindShake")
+
+	local active = 0
+
+	debug.profilebegin("Update")
+
+	local now = os.clock()
+	local slowerDeltaTime = deltaTime * 3
+	local step = math.min(1, deltaTime * 5)
+
+	-- Reuse tables to avoid garbage collection
+	local bulkMoveIndex = 0
+	local partList = self._partList
+	local cframeList = self._cframeList
+	table.clear(partList)
+	table.clear(cframeList)
+
+	-- Cache hot values
+	local objectMetadata = self.ObjectMetadata
+	local camera = workspace.CurrentCamera
+	local cameraPos = camera.CFrame.Position
+	local renderDistance = self.RenderDistance
+	local maxRefreshRate = self.MaxRefreshRate
+	local sharedSettings = self.SharedSettings
+	local sharedWindPower = sharedSettings.WindPower
+	local sharedWindSpeed = sharedSettings.WindSpeed
+	local sharedWindDirection = sharedSettings.WindDirection
+
+	-- Update objects in view at their respective refresh rates
+	self.VectorMap:ForEachObjectInView(camera, renderDistance, function(className: string, object: BasePart | Bone)
+		local objMeta = objectMetadata[object]
+		local lastUpdate = objMeta.LastUpdate or 0
+		local isBone = className == "Bone"
+
+		-- Determine if the object refresh rate
+		local objectCFrame = if isBone then (object :: Bone).WorldCFrame else object.CFrame
+		local distanceAlpha = ((cameraPos - objectCFrame.Position).Magnitude / renderDistance)
+		local distanceAlphaSq = distanceAlpha * distanceAlpha
+		local jitter = (1 / math.random(60, 120))
+		local refreshRate = (slowerDeltaTime * distanceAlphaSq) + maxRefreshRate
+
+		if (now - lastUpdate) + jitter <= refreshRate then
+			-- It is not yet time to update
+			return
+		end
+
+		objMeta.LastUpdate = now
+		active += 1
+
+		local objSettings = objMeta.Settings
+
+		local windDirection = (objSettings.WindDirection or sharedWindDirection)
+		if windDirection.Magnitude < 1e-5 then
+			return
+		end
+
+		local amp = (objSettings.WindPower or sharedWindPower) * 0.2
+		if amp < 1e-5 then
+			return
+		end
+
+		local freq = now * ((objSettings.WindSpeed or sharedWindSpeed) * 0.08)
+		if freq < 1e-5 then
+			return
+		end
+
+		local seed = objMeta.Seed
+		local animValue = (math.noise(freq, 0, seed) + 0.4) * amp
+		local lerpAlpha = math.clamp(step + distanceAlphaSq, 0.1, 0.5)
+		local lowAmp = amp / 3
+
+		local origin = objMeta.Origin * (objSettings.PivotOffset or CFrame.identity)
+		local localWindDirection = origin:VectorToObjectSpace(windDirection)
+
+		if isBone then
+			local bone: Bone = object :: Bone
+			bone.Transform = bone.Transform:Lerp(
+				(
+					CFrame.fromAxisAngle(localWindDirection:Cross(Vector3.yAxis), -animValue)
+					* CFrame.Angles(
+						math.noise(seed, 0, freq) * lowAmp,
+						math.noise(seed, freq, 0) * lowAmp,
+						math.noise(freq, seed, 0) * lowAmp
+					)
+				) + (localWindDirection * animValue * amp),
+				lerpAlpha
+			)
+		else
+			bulkMoveIndex += 1
+			partList[bulkMoveIndex] = object
+			cframeList[bulkMoveIndex] = objectCFrame:Lerp(
+				(
+					origin
+					* CFrame.fromAxisAngle(localWindDirection:Cross(Vector3.yAxis), -animValue)
+					* CFrame.Angles(
+						math.noise(seed, 0, freq) * lowAmp,
+						math.noise(seed, freq, 0) * lowAmp,
+						math.noise(freq, seed, 0) * lowAmp
+					)
+					* (objSettings.PivotOffsetInverse or CFrame.identity)
+				) + (windDirection * animValue * (amp * 2)),
+				lerpAlpha
+			)
+		end
+	end)
+
+	self.Active = active
+
+	debug.profileend()
+
+	workspace:BulkMoveTo(partList, cframeList, Enum.BulkMoveMode.FireCFrameChanged)
+
+	debug.profileend()
+end
+
+function WindShake:Pause()
+	if self.UpdateConnection then
+		self.UpdateConnection:Disconnect()
+		self.UpdateConnection = nil
+	end
+
+	self.Active = 0
+	self.Running = false
+
+	PausedEvent:Fire()
+end
+
+function WindShake:Resume()
+	if self.Running then
+		return
+	else
+		self.Running = true
+	end
+
+	-- Connect updater
+	self.UpdateConnection = self:Connect("Update", RunService.Heartbeat)
+
+	ResumedEvent:Fire()
+end
+
+function WindShake:Init(config: { MatchWorkspaceWind: boolean? })
+	if self.Initialized then
+		return
+	end
+
+	-- Define attributes if they're undefined.
+	local power = script:GetAttribute("WindPower")
+	local speed = script:GetAttribute("WindSpeed")
+	local direction = script:GetAttribute("WindDirection")
+
+	if typeof(power) ~= "number" then
+		script:SetAttribute("WindPower", FALLBACK_SETTINGS.WindPower)
+	end
+
+	if typeof(speed) ~= "number" then
+		script:SetAttribute("WindSpeed", FALLBACK_SETTINGS.WindSpeed)
+	end
+
+	if typeof(direction) ~= "Vector3" then
+		script:SetAttribute("WindDirection", FALLBACK_SETTINGS.WindDirection)
+	end
+
+	-- Clear any old stuff.
+	self:Cleanup()
+	self.Initialized = true
+
+	-- Wire up tag listeners.
+	local windShakeAdded = CollectionService:GetInstanceAddedSignal(COLLECTION_TAG)
+	self.AddedConnection = self:Connect("AddObjectShake", windShakeAdded)
+
+	local windShakeRemoved = CollectionService:GetInstanceRemovedSignal(COLLECTION_TAG)
+	self.RemovedConnection = self:Connect("RemoveObjectShake", windShakeRemoved)
+
+	for _, object in CollectionService:GetTagged(COLLECTION_TAG) do
+		self:AddObjectShake(object)
+	end
+
+	-- Wire up workspace wind.
+	if config and config.MatchWorkspaceWind then
+		self:MatchWorkspaceWind()
+		self.WorkspaceWindConnection = workspace:GetPropertyChangedSignal("GlobalWind"):Connect(function()
+			self:MatchWorkspaceWind()
+		end)
+	end
+
+	-- Automatically start.
+	self:Resume()
+end
+
+function WindShake:Cleanup()
+	if not self.Initialized then
+		return
+	end
+
+	self:Pause()
+
+	if self.AddedConnection then
+		self.AddedConnection:Disconnect()
+		self.AddedConnection = nil
+	end
+
+	if self.RemovedConnection then
+		self.RemovedConnection:Disconnect()
+		self.RemovedConnection = nil
+	end
+
+	if self.WorkspaceWindConnection then
+		self.WorkspaceWindConnection:Disconnect()
+		self.WorkspaceWindConnection = nil
+	end
+
+	table.clear(self.ObjectMetadata)
+	self.VectorMap:ClearAll()
+
+	self.Handled = 0
+	self.Active = 0
+	self.Initialized = false
+end
+
+function WindShake:UpdateObjectSettings(object: Instance, settingsTable: WindShakeSettings)
+	if typeof(object) ~= "Instance" then
+		return
+	end
+
+	if typeof(settingsTable) ~= "table" then
+		return
+	end
+
+	if not self.ObjectMetadata[object] and (object ~= script) then
+		return
+	end
+
+	for key, value in settingsTable do
+		object:SetAttribute(key, value)
+	end
+
+	ObjectShakeUpdatedEvent:Fire(object)
+end
+
+function WindShake:UpdateAllObjectSettings(settingsTable: WindShakeSettings)
+	if typeof(settingsTable) ~= "table" then
+		return
+	end
+
+	for obj, _objMeta in self.ObjectMetadata do
+		for key, value in settingsTable do
+			obj:SetAttribute(key, value)
+		end
+		ObjectShakeUpdatedEvent:Fire(obj)
+	end
+end
+
+function WindShake:SetDefaultSettings(settingsTable: WindShakeSettings)
+	self:UpdateObjectSettings(script, settingsTable)
+end
+
+function WindShake:MatchWorkspaceWind()
+	local workspaceWind = workspace.GlobalWind
+	local windDirection = workspaceWind.Unit
+	local windSpeed, windPower = 0, 0
+
+	local windMagnitude = workspaceWind.Magnitude
+	if windMagnitude > 0 then
+		windPower = if windMagnitude > 1 then math.log10(windMagnitude) + 0.2 else 0.3
+		windSpeed = if windMagnitude < 100 then (windMagnitude * 1.2) + 5 else 125
+	end
+
+	self:SetDefaultSettings({
+		WindDirection = windDirection,
+		WindSpeed = windSpeed,
+		WindPower = windPower,
+	})
+end
+
+return WindShake
+]]></ProtectedString>
+			<string name="ScriptGuid">{CAE63E77-1BC5-4919-BB38-97AE86E137C5}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">WindShake</string>
+			<int64 name="SourceAssetId">6377120469</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+		<Item class="ModuleScript" referent="RBXA62D78BCD67447CAA37F480B18B8571E">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[local Settings = {}
+
+local SettingTypes = {
+	WindPower = "number",
+	WindSpeed = "number",
+	WindDirection = "Vector3",
+	PivotOffset = "CFrame",
+}
+
+function Settings.new(object: BasePart | Bone | ModuleScript)
+	local objectSettings = {}
+
+	-- Initial settings
+	local WindPower = object:GetAttribute("WindPower")
+	local WindSpeed = object:GetAttribute("WindSpeed")
+	local WindDirection = object:GetAttribute("WindDirection")
+
+	objectSettings.WindPower = if typeof(WindPower) == SettingTypes.WindPower then WindPower else nil
+	objectSettings.WindSpeed = if typeof(WindSpeed) == SettingTypes.WindSpeed then WindSpeed else nil
+	objectSettings.WindDirection = if typeof(WindDirection) == SettingTypes.WindDirection
+		then (if WindDirection.Magnitude > 0 then WindDirection.Unit else Vector3.zero)
+		else nil
+	objectSettings.PivotOffset = if object:IsA("BasePart") then object.PivotOffset else nil
+	objectSettings.PivotOffsetInverse = if typeof(objectSettings.PivotOffset) == "CFrame"
+		then objectSettings.PivotOffset:Inverse()
+		else nil
+
+	-- Update settings on event
+
+	local PowerConnection = object:GetAttributeChangedSignal("WindPower"):Connect(function()
+		WindPower = object:GetAttribute("WindPower")
+		objectSettings.WindPower = if typeof(WindPower) == SettingTypes.WindPower then WindPower else nil
+	end)
+
+	local SpeedConnection = object:GetAttributeChangedSignal("WindSpeed"):Connect(function()
+		WindSpeed = object:GetAttribute("WindSpeed")
+		objectSettings.WindSpeed = if typeof(WindSpeed) == SettingTypes.WindSpeed then WindSpeed else nil
+	end)
+
+	local DirectionConnection = object:GetAttributeChangedSignal("WindDirection"):Connect(function()
+		WindDirection = object:GetAttribute("WindDirection")
+		objectSettings.WindDirection = if typeof(WindDirection) == SettingTypes.WindDirection
+			then (if WindDirection.Magnitude > 0 then WindDirection.Unit else Vector3.zero)
+			else nil
+	end)
+
+	local PivotConnection
+	if object:IsA("BasePart") then
+		PivotConnection = object:GetPropertyChangedSignal("PivotOffset"):Connect(function()
+			objectSettings.PivotOffset = object.PivotOffset
+			objectSettings.PivotOffsetInverse = objectSettings.PivotOffset:Inverse()
+		end)
+	end
+
+	-- Cleanup function for when shake is removed or object is unloaded
+
+	function objectSettings:Destroy()
+		PowerConnection:Disconnect()
+		SpeedConnection:Disconnect()
+		DirectionConnection:Disconnect()
+		if PivotConnection then
+			PivotConnection:Disconnect()
+		end
+
+		table.clear(objectSettings)
+	end
+
+	return objectSettings
+end
+
+return Settings
+]]></ProtectedString>
+				<string name="ScriptGuid">{1A03769F-39D3-48DF-85F5-D878D56D6C9B}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Settings</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+		<Item class="ModuleScript" referent="RBX5D092272EB8F4A64A7B32FFDC93B2BC7">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[--!strict
+
+local VectorMap = {}
+VectorMap.__index = VectorMap
+
+function VectorMap.new(voxelSize: number?)
+	return setmetatable({
+		_voxelSize = voxelSize or 50,
+		_voxels = {},
+	}, VectorMap)
+end
+
+function VectorMap:_debugDrawVoxel(voxelKey: Vector3)
+	local box = Instance.new("Part")
+	box.Name = tostring(voxelKey)
+	box.Anchored = true
+	box.CanCollide = false
+	box.Transparency = 1
+	box.Size = Vector3.one * self._voxelSize
+	box.Position = (voxelKey * self._voxelSize) + (Vector3.one * (self._voxelSize / 2))
+	box.Parent = workspace
+
+	local selection = Instance.new("SelectionBox")
+	selection.Color3 = Color3.new(0, 0, 1)
+	selection.Adornee = box
+	selection.Parent = box
+
+	task.delay(1 / 30, box.Destroy, box)
+end
+
+function VectorMap:AddObject(position: Vector3, object: any)
+	local className = object.ClassName
+
+	local voxelSize = self._voxelSize
+	local voxelKey = Vector3.new(
+		math.floor(position.X / voxelSize),
+		math.floor(position.Y / voxelSize),
+		math.floor(position.Z / voxelSize)
+	)
+
+	local voxel = self._voxels[voxelKey]
+
+	if voxel == nil then
+		self._voxels[voxelKey] = {
+			[className] = { object },
+		}
+	elseif voxel[className] == nil then
+		voxel[className] = { object }
+	else
+		table.insert(voxel[className], object)
+	end
+
+	return voxelKey
+end
+
+function VectorMap:RemoveObject(voxelKey: Vector3, object: any)
+	local voxel = self._voxels[voxelKey]
+
+	if voxel == nil then
+		return
+	end
+
+	local className = object.ClassName
+	if voxel[className] == nil then
+		return
+	end
+
+	local classBucket = voxel[className]
+	for index, storedObject in classBucket do
+		if storedObject == object then
+			-- Swap remove to avoid shifting
+			local n = #classBucket
+			classBucket[index] = classBucket[n]
+			classBucket[n] = nil
+			break
+		end
+	end
+
+	-- Remove empty class bucket
+	if #classBucket == 0 then
+		voxel[className] = nil
+
+		-- Remove empty voxel
+		if next(voxel) == nil then
+			self._voxels[voxelKey] = nil
+		end
+	end
+end
+
+function VectorMap:GetVoxel(voxelKey: Vector3)
+	return self._voxels[voxelKey]
+end
+
+function VectorMap:ForEachObjectInRegion(top: Vector3, bottom: Vector3, callback: (string, any) -> ())
+	local voxelSize = self._voxelSize
+	local xMin, yMin, zMin = math.min(bottom.X, top.X), math.min(bottom.Y, top.Y), math.min(bottom.Z, top.Z)
+	local xMax, yMax, zMax = math.max(bottom.X, top.X), math.max(bottom.Y, top.Y), math.max(bottom.Z, top.Z)
+
+	for x = math.floor(xMin / voxelSize), math.floor(xMax / voxelSize) do
+		for z = math.floor(zMin / voxelSize), math.floor(zMax / voxelSize) do
+			for y = math.floor(yMin / voxelSize), math.floor(yMax / voxelSize) do
+				local voxel = self._voxels[Vector3.new(x, y, z)]
+				if not voxel then
+					continue
+				end
+
+				for className, objects in voxel do
+					for _, object in objects do
+						callback(className, object)
+					end
+				end
+			end
+		end
+	end
+end
+
+function VectorMap:ForEachObjectInView(camera: Camera, distance: number, callback: (string, any) -> ())
+	local voxelSize = self._voxelSize
+	local cameraCFrame = camera.CFrame
+	local cameraPos = cameraCFrame.Position
+	local rightVec, upVec = cameraCFrame.RightVector, cameraCFrame.UpVector
+
+	local distance2 = distance / 2
+	local farPlaneHeight2 = math.tan(math.rad((camera.FieldOfView + 5) / 2)) * distance
+	local farPlaneWidth2 = farPlaneHeight2 * (camera.ViewportSize.X / camera.ViewportSize.Y)
+	local farPlaneCFrame = cameraCFrame * CFrame.new(0, 0, -distance)
+	local farPlaneTopLeft = farPlaneCFrame * Vector3.new(-farPlaneWidth2, farPlaneHeight2, 0)
+	local farPlaneTopRight = farPlaneCFrame * Vector3.new(farPlaneWidth2, farPlaneHeight2, 0)
+	local farPlaneBottomLeft = farPlaneCFrame * Vector3.new(-farPlaneWidth2, -farPlaneHeight2, 0)
+	local farPlaneBottomRight = farPlaneCFrame * Vector3.new(farPlaneWidth2, -farPlaneHeight2, 0)
+
+	local frustumCFrameInverse = (cameraCFrame * CFrame.new(0, 0, -distance2)):Inverse()
+
+	local rightNormal = upVec:Cross(farPlaneBottomRight - cameraPos).Unit
+	local leftNormal = upVec:Cross(farPlaneBottomLeft - cameraPos).Unit
+	local topNormal = rightVec:Cross(cameraPos - farPlaneTopRight).Unit
+	local bottomNormal = rightVec:Cross(cameraPos - farPlaneBottomRight).Unit
+
+	local minBound =
+		cameraPos:Min(farPlaneTopLeft):Min(farPlaneTopRight):Min(farPlaneBottomLeft):Min(farPlaneBottomRight)
+	local maxBound =
+		cameraPos:Max(farPlaneTopLeft):Max(farPlaneTopRight):Max(farPlaneBottomLeft):Max(farPlaneBottomRight)
+
+	minBound = Vector3.new(
+		math.floor(minBound.X / voxelSize),
+		math.floor(minBound.Y / voxelSize),
+		math.floor(minBound.Z / voxelSize)
+	)
+	maxBound = Vector3.new(
+		math.floor(maxBound.X / voxelSize),
+		math.floor(maxBound.Y / voxelSize),
+		math.floor(maxBound.Z / voxelSize)
+	)
+
+	local function isPointInView(point: Vector3): boolean
+		-- Check if point lies outside frustum OBB
+		local relativeToOBB = frustumCFrameInverse * point
+		if
+			relativeToOBB.X > farPlaneWidth2
+			or relativeToOBB.X < -farPlaneWidth2
+			or relativeToOBB.Y > farPlaneHeight2
+			or relativeToOBB.Y < -farPlaneHeight2
+			or relativeToOBB.Z > distance2
+			or relativeToOBB.Z < -distance2
+		then
+			return false
+		end
+
+		-- Check if point lies outside a frustum plane
+		local lookToCell = point - cameraPos
+		if
+			rightNormal:Dot(lookToCell) < 0
+			or leftNormal:Dot(lookToCell) > 0
+			or topNormal:Dot(lookToCell) < 0
+			or bottomNormal:Dot(lookToCell) > 0
+		then
+			return false
+		end
+
+		return true
+	end
+
+	for x = minBound.X, maxBound.X do
+		local xMin = x * voxelSize
+		local xMax = xMin + voxelSize
+		local xPos = math.clamp(farPlaneCFrame.X, xMin, xMax)
+
+		for y = minBound.Y, maxBound.Y do
+			local yMin = y * voxelSize
+			local yMax = yMin + voxelSize
+			local yPos = math.clamp(farPlaneCFrame.Y, yMin, yMax)
+
+			for z = minBound.Z, maxBound.Z do
+				local zMin = z * voxelSize
+				local zMax = zMin + voxelSize
+
+				local voxelNearestPoint = Vector3.new(xPos, yPos, math.clamp(farPlaneCFrame.Z, zMin, zMax))
+				if isPointInView(voxelNearestPoint) then
+					-- Found the first in frustum, now binary search for the last
+					local entry, exit = z, minBound.Z - 1
+					local left = z
+					local right = maxBound.Z
+
+					while left <= right do
+						local mid = math.floor((left + right) / 2)
+						local midPos = Vector3.new(
+							xPos,
+							yPos,
+							math.clamp(farPlaneCFrame.Z, mid * voxelSize, mid * voxelSize + voxelSize)
+						)
+
+						if isPointInView(midPos) then
+							exit = mid
+							left = mid + 1
+						else
+							right = mid - 1
+						end
+					end
+
+					for fillZ = entry, exit do
+						local voxel = self._voxels[Vector3.new(x, y, fillZ)]
+						if voxel then
+							for className, objects in voxel do
+								for _, object in objects do
+									callback(className, object)
+								end
+							end
+						end
+					end
+
+					break
+				end
+			end
+		end
+	end
+end
+
+function VectorMap:ClearAll()
+	self._voxels = {}
+end
+
+return VectorMap
+]]></ProtectedString>
+				<string name="ScriptGuid">{8CA5C1E7-31E5-4E3D-A33C-F7F520D50607}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">VectorMap</string>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="></SharedString>
+	</SharedStrings>
+</roblox>
