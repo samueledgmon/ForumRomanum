@@ -3,7 +3,7 @@ local Players = game:GetService("Players")
 
 -- Create the UnreliableRemoteEvent if it doesn't exist.
 -- UnreliableRemoteEvent is perfect for fast, continuous data where dropped packets don't matter.
-local remoteName = "HeadMovementReplication"
+local remoteName = "CharacterControllerPlusReplication"
 local remote = ReplicatedStorage:FindFirstChild(remoteName)
 
 if not remote then

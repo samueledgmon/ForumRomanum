@@ -5,7 +5,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local remote = ReplicatedStorage:WaitForChild("HeadMovementReplication")
+local remote = ReplicatedStorage:WaitForChild("CharacterControllerPlusReplication")
 
 local targetAngles = {}
 local UPDATE_RATE = 1 / 30
@@ -13,8 +13,14 @@ local timeSinceLastSend = 0
 local LOCAL_SMOOTHNESS = 18 
 local MAX_LOOK_ANGLE = math.rad(75)
 
-local LEAN_AMOUNT = 0.04
-local MAX_LEAN = math.rad(35)
+local LEAN_AMOUNT = 0.01
+local MAX_LEAN = math.rad(30)
+
+-- Acceleration Configuration
+local ACCELERATION_TIME = 0.6 -- Seconds to reach max speed
+local MAX_WALKSPEED = 12
+local MIN_WALKSPEED = 4 -- Start speed
+local currentSpeedAlpha = 0
 
 local smoothedVelocities = {}
 
@@ -80,7 +86,21 @@ RunService.Stepped:Connect(function(_, deltaTime)
 	-- Local Player
 	if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
 		local hrp = player.Character.HumanoidRootPart
+		local humanoid = player.Character:FindFirstChild("Humanoid")
 		initPlayerOffsets(player)
+		
+		-- Parabolic Movement Acceleration
+		if humanoid then
+			if humanoid.MoveDirection.Magnitude > 0 then
+				currentSpeedAlpha = math.clamp(currentSpeedAlpha + (deltaTime / ACCELERATION_TIME), 0, 1)
+			else
+				-- Quickly decelerate the alpha when letting go to avoid icy sliding
+				currentSpeedAlpha = math.clamp(currentSpeedAlpha - (deltaTime / 0.15), 0, 1)
+			end
+			
+			local parabolicAlpha = currentSpeedAlpha ^ 2
+			humanoid.WalkSpeed = MIN_WALKSPEED + (MAX_WALKSPEED - MIN_WALKSPEED) * parabolicAlpha
+		end
 		
 		local lookVector = camera.CFrame.LookVector
 		local pitch = math.asin(lookVector.Y)
