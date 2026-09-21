@@ -9,7 +9,7 @@ local TAG_NAMES = {"WindShake", "TreeShake", "treeshake"} -- The tags used on yo
 local WIND_MODULE_NAME = "WindShake" -- The name of the module in ReplicatedStorage
 
 -- POWER MULTIPLIER
-local WIND_STRENGTH_MULTIPLIER = 10
+local WIND_STRENGTH_MULTIPLIER = 1
 
 function WindController.Start()
 	local Shared = ReplicatedStorage:WaitForChild("Shared")
