@@ -22,6 +22,8 @@ end
 
 local BookSystemServer = require(script:WaitForChild("BookSystemServer"))
 local PlayerSetupServer = require(script:WaitForChild("PlayerSetupServer"))
+local DataManager = require(script:WaitForChild("DataManager"))
 
 BookSystemServer.Start()
 PlayerSetupServer.Start()
+DataManager.Init()
