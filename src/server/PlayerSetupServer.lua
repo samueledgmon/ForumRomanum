@@ -43,18 +43,42 @@ function PlayerSetupServer.Start()
 		local nameTagTemplate = ReplicatedStorage:FindFirstChild("NameTag")
 		if nameTagTemplate then
 			local tag = nameTagTemplate:Clone()
+			tag.Parent = character:WaitForChild("Head")
 			
-			if player:IsInGroup(ROME_GROUP_ID) then
-				local role = player:GetRoleInGroup(ROME_GROUP_ID)
-				tag.GroupRank.Text = "ROMA"
-				tag.GroupRank.TextColor3 = Color3.fromRGB(196, 40, 28)
-				tag.UserName.Text = player.Name .. " | " .. role
-			else
-				tag.GroupRank.Text = ""
-				tag.UserName.Text = player.Name .. " | Visitor"
+			local DataManager = require(game.ServerScriptService.Server.DataManager)
+			
+			local function updateTag()
+				local isInGroup = player:IsInGroup(ROME_GROUP_ID)
+				local role = isInGroup and player:GetRoleInGroup(ROME_GROUP_ID) or "Visitor"
+				
+				local currentData = DataManager.GetAllData(player)
+				local roleplayName = (currentData and currentData.RoleplayName ~= "") and currentData.RoleplayName or player.Name
+				
+				if isInGroup then
+					tag.GroupRank.Text = "ROMA"
+					tag.GroupRank.TextColor3 = Color3.fromRGB(196, 40, 28)
+					tag.UserName.Text = roleplayName .. " | " .. role
+				else
+					tag.GroupRank.Text = ""
+					tag.UserName.Text = roleplayName .. " | Visitor"
+				end
 			end
 			
-			tag.Parent = character:WaitForChild("Head")
+			-- Update dynamically when data changes (e.g. they finish NameChanger UI or it loads late)
+			local conn
+			conn = DataManager.OnDataUpdatedEvent:Connect(function(updatedPlayer)
+				if updatedPlayer == player then
+					if character and character.Parent then
+						task.spawn(updateTag)
+					else
+						-- Character died/despawned, disconnect
+						if conn then conn:Disconnect() end
+					end
+				end
+			end)
+			
+			-- Initial setup (spawned to avoid holding up other character setup during group API yielding)
+			task.spawn(updateTag)
 		end
 
 		---------------------------------------------------------
