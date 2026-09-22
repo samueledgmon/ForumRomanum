@@ -1,23 +1,32 @@
-local Names = {
-	-- Male forms
+local MaleNames = {
 	"Gaius", "Lucius", "Marcus", "Publius", "Quintus", "Titus", 
 	"Tiberius", "Sextus", "Aulus", "Decimus", "Gnaeus", "Spurius", 
-	"Manius", "Servius", "Appius", "Numerius",
-	
-	-- Female forms
+	"Manius", "Servius", "Appius", "Numerius"
+}
+
+local FemaleNames = {
 	"Gaia", "Lucia", "Marca", "Publia", "Quinta", "Tita", 
 	"Tiberia", "Sexta", "Aula", "Decima", "Gnaea", "Spuria", 
 	"Mania", "Servia", "Appia", "Numeria"
 }
 
--- Creating a hash map for O(1) lookup on the server to validate names quickly
+local AllNames = {}
 local ValidNames = {}
-for _, name in ipairs(Names) do
+
+for _, name in ipairs(MaleNames) do
+	table.insert(AllNames, name)
+	ValidNames[name] = true
+end
+
+for _, name in ipairs(FemaleNames) do
+	table.insert(AllNames, name)
 	ValidNames[name] = true
 end
 
 return {
-	List = Names,
+	List = AllNames,
+	MaleList = MaleNames,
+	FemaleList = FemaleNames,
 	IsValid = function(name: string)
 		return ValidNames[name] ~= nil
 	end,

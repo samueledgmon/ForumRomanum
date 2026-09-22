@@ -82,42 +82,68 @@ local function createUI()
 	SelectedLabel.TextSize = 18
 	SelectedLabel.Parent = Container
 
-	-- Scrollable List
-	NameListContainer = Instance.new("ScrollingFrame")
+	-- Lists Container
+	NameListContainer = Instance.new("Frame")
 	NameListContainer.Size = UDim2.new(0.9, 0, 0.6, 0)
 	NameListContainer.Position = UDim2.new(0.05, 0, 0.2, 0)
 	NameListContainer.BackgroundTransparency = 1
-	NameListContainer.ScrollBarThickness = 6
-	NameListContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
-	NameListContainer.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	NameListContainer.Parent = Container
 
-	local listLayout = Instance.new("UIListLayout")
-	listLayout.Padding = UDim.new(0, 5)
-	listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	listLayout.Parent = NameListContainer
+	local function createList(titleText, namesList, xPosition)
+		local ListWrapper = Instance.new("Frame")
+		ListWrapper.Size = UDim2.new(0.48, 0, 1, 0)
+		ListWrapper.Position = UDim2.new(xPosition, 0, 0, 0)
+		ListWrapper.BackgroundTransparency = 1
+		ListWrapper.Parent = NameListContainer
 
-	-- Populate List
-	for _, nameString in ipairs(Names.List) do
-		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(0.9, 0, 0, 40)
-		btn.BackgroundColor3 = Color3.new(0.3, 0.15, 0.1)
-		btn.Text = nameString
-		btn.TextColor3 = Color3.new(1, 1, 1)
-		btn.FontFace = Font.new("rbxasset://fonts/families/Guru.json", Enum.FontWeight.Regular)
-		btn.TextSize = 20
-		btn.Parent = NameListContainer
+		local ListTitle = Instance.new("TextLabel")
+		ListTitle.Size = UDim2.new(1, 0, 0, 20)
+		ListTitle.Position = UDim2.new(0, 0, 0, 0)
+		ListTitle.BackgroundTransparency = 1
+		ListTitle.FontFace = Font.new("rbxasset://fonts/families/Guru.json", Enum.FontWeight.Bold)
+		ListTitle.Text = titleText
+		ListTitle.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+		ListTitle.TextSize = 18
+		ListTitle.Parent = ListWrapper
 
-		local btnCorner = Instance.new("UICorner")
-		btnCorner.CornerRadius = UDim.new(0, 4)
-		btnCorner.Parent = btn
+		local ScrollFrame = Instance.new("ScrollingFrame")
+		ScrollFrame.Size = UDim2.new(1, 0, 1, -25)
+		ScrollFrame.Position = UDim2.new(0, 0, 0, 25)
+		ScrollFrame.BackgroundTransparency = 1
+		ScrollFrame.ScrollBarThickness = 6
+		ScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+		ScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		ScrollFrame.Parent = ListWrapper
 
-		btn.MouseButton1Click:Connect(function()
-			selectedName = nameString
-			SelectedLabel.Text = "Selected: " .. selectedName
-			SelectedLabel.TextColor3 = Color3.new(1, 1, 1)
-		end)
+		local listLayout = Instance.new("UIListLayout")
+		listLayout.Padding = UDim.new(0, 5)
+		listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		listLayout.Parent = ScrollFrame
+
+		for _, nameString in ipairs(namesList) do
+			local btn = Instance.new("TextButton")
+			btn.Size = UDim2.new(0.9, 0, 0, 30)
+			btn.BackgroundColor3 = Color3.new(0.3, 0.15, 0.1)
+			btn.Text = nameString
+			btn.TextColor3 = Color3.new(1, 1, 1)
+			btn.FontFace = Font.new("rbxasset://fonts/families/Guru.json", Enum.FontWeight.Regular)
+			btn.TextSize = 18
+			btn.Parent = ScrollFrame
+
+			local btnCorner = Instance.new("UICorner")
+			btnCorner.CornerRadius = UDim.new(0, 4)
+			btnCorner.Parent = btn
+
+			btn.MouseButton1Click:Connect(function()
+				selectedName = nameString
+				SelectedLabel.Text = "Selected: " .. selectedName
+				SelectedLabel.TextColor3 = Color3.new(1, 1, 1)
+			end)
+		end
 	end
+
+	createList("Masculine", Names.MaleList, 0)
+	createList("Feminine", Names.FemaleList, 0.52)
 
 	-- Submit Button
 	SubmitButton = Instance.new("TextButton")
