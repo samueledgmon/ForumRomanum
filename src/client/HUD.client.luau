@@ -62,6 +62,11 @@ DenariiLabel.Parent = Container
 
 -- Listen for updates
 UpdateHUDEvent.OnClientEvent:Connect(function(data)
+	print("[Client Datastore Update]:")
+	for key, value in pairs(data) do
+		print(`  {key}: {value}`)
+	end
+	
 	if data.RoleplayName and data.RoleplayName ~= "" then
 		NameLabel.Text = "Name: " .. data.RoleplayName
 	else

@@ -6,6 +6,7 @@ local ProfileTemplate = {
 	RoleplayName = "",
 	Denarii = 0,
 	Gens = "",
+	Favorited = 0,
 }
 
 local PlayerProfileStore = ProfileStore.New("PlayerDataStore", ProfileTemplate)
@@ -24,8 +25,13 @@ if not DataEvents then
 	local updateHUD = Instance.new("RemoteEvent")
 	updateHUD.Name = "UpdateHUD"
 	updateHUD.Parent = DataEvents
+	
+	local promptFav = Instance.new("RemoteEvent")
+	promptFav.Name = "PromptFavorite"
+	promptFav.Parent = DataEvents
 end
 local UpdateHUDEvent = DataEvents:WaitForChild("UpdateHUD")
+local PromptFavoriteEvent = DataEvents:WaitForChild("PromptFavorite")
 
 -- Event fired when a player joins but is missing crucial information (like a name or gens)
 DataManager.OnMissingData = Instance.new("BindableEvent") 
@@ -79,7 +85,15 @@ function DataManager.PlayerAdded(player)
 			DataManager.Profiles[player] = profile
 			
 			-- Automatically reconcile new keys from the template to old player data
-			-- Note: ProfileStore v2 automatically does this, but we explicitly structure it here.
+			profile.Data.Favorited = (profile.Data.Favorited or 0) + 1
+			
+			print(`[DataManager] Successfully loaded profile for {player.Name}:`)
+			print(profile.Data)
+			
+			if profile.Data.Favorited >= 10 then
+				profile.Data.Favorited = 0
+				PromptFavoriteEvent:FireClient(player)
+			end
 			
 			-- Send initial data to the client's HUD
 			replicateDataToClient(player)
