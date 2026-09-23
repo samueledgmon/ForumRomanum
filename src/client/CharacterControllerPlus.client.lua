@@ -17,9 +17,10 @@ local LEAN_AMOUNT = 0.01
 local MAX_LEAN = math.rad(30)
 
 -- Acceleration Configuration
-local ACCELERATION_TIME = 0.6 -- Seconds to reach max speed
-local MAX_WALKSPEED = 12
-local MIN_WALKSPEED = 4 -- Start speed
+local MovementConfig = require(ReplicatedStorage.Shared.MovementConfig)
+local ACCELERATION_TIME = MovementConfig.AccelerationTime -- Seconds to reach max speed
+local MAX_WALKSPEED = MovementConfig.MaxWalkSpeed
+local MIN_WALKSPEED = MovementConfig.MinWalkSpeed
 local currentSpeedAlpha = 0
 
 local smoothedVelocities = {}

@@ -36,6 +36,18 @@ function PlayerSetupServer.Start()
 		else
 			hum.JumpHeight = game:GetService("StarterPlayer").CharacterJumpHeight
 		end
+		
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.CollisionGroup = "Players"
+			end
+		end
+		
+		character.DescendantAdded:Connect(function(descendant)
+			if descendant:IsA("BasePart") then
+				descendant.CollisionGroup = "Players"
+			end
+		end)
 
 		---------------------------------------------------------
 		-- 2. NameTags Setup
@@ -49,7 +61,7 @@ function PlayerSetupServer.Start()
 			
 			local function updateTag()
 				local isInGroup = player:IsInGroup(ROME_GROUP_ID)
-				local role = isInGroup and player:GetRoleInGroup(ROME_GROUP_ID) or "Visitor"
+				local role = isInGroup and player:GetRoleInGroup(ROME_GROUP_ID) or "Traveler"
 				
 				local currentData = DataManager.GetAllData(player)
 				local roleplayName = (currentData and currentData.RoleplayName ~= "") and currentData.RoleplayName or player.Name
@@ -60,7 +72,7 @@ function PlayerSetupServer.Start()
 					tag.UserName.Text = roleplayName .. " | " .. role
 				else
 					tag.GroupRank.Text = ""
-					tag.UserName.Text = roleplayName .. " | Visitor"
+					tag.UserName.Text = roleplayName .. " | Traveler"
 				end
 			end
 			
