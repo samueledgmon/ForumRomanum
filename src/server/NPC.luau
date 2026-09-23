@@ -403,7 +403,9 @@ function NPC:PathfindTo(targetPos)
 		WaypointSpacing = 8, -- Reduces the density of mini-nodes to smooth out straight paths
 		Costs = {
 			Road = 0.1,         -- Invisible parts with a PathfindingModifier labeled "Road"
-			Cobblestone = 0.1,  -- Natively prefers Terrain Cobblestone
+			Snow = 0.1,
+			Ice = 1,
+			Cobblestone = 1,  -- Natively prefers Terrain Cobblestone
 			Pavement = 0.1,     -- Natively prefers Terrain Pavement
 			Grass = 5.0,        -- Actively tries to avoid walking on Terrain Grass
 			Water = math.huge   -- Completely refuses to walk in Water
