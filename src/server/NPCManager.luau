@@ -7,6 +7,7 @@ pcall(function()
 	PhysicsService:RegisterCollisionGroup("NPCs")
 	PhysicsService:RegisterCollisionGroup("Players")
 	PhysicsService:CollisionGroupSetCollidable("NPCs", "Players", false)
+	PhysicsService:CollisionGroupSetCollidable("NPCs", "NPCs", false)
 end)
 
 local NPCManager = {}
@@ -44,13 +45,30 @@ end
 		- FleeWalkSpeed: number (default 24)
 ]]
 function NPCManager.SpawnNPC(model, params)
+	params = params or {}
 	-- Ensure model has required components
 	if not model:FindFirstChild("Humanoid") or not model:FindFirstChild("HumanoidRootPart") or not model:FindFirstChild("Head") then
 		warn("Failed to spawn NPC: Model is missing Humanoid, HumanoidRootPart, or Head.")
 		return nil
 	end
 	
-	local newNPC = NPC.new(model, params or {})
+	local classType = params.Class or "NPC"
+	local classModule
+	
+	if classType == "NPC" then
+		classModule = NPC
+	elseif classType == "NameChanger" then
+		classModule = require(script.Parent.NameChangerNPC)
+	elseif classType == "Trader" then
+		classModule = require(script.Parent.TraderNPC)
+	elseif classType == "Teleport" then
+		classModule = require(script.Parent.TeleportNPC)
+	else
+		warn(`Unknown NPC class: {classType}, defaulting to regular NPC.`)
+		classModule = NPC
+	end
+	
+	local newNPC = classModule.new(model, params)
 	table.insert(NPCManager._npcs, newNPC)
 	return newNPC
 end

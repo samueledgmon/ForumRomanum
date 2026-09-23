@@ -14,7 +14,7 @@ local POIActions = {
 	},
 	Market = {
 		Animations = {"rbxassetid://507770239", "rbxassetid://507766388"}, -- User can replace these later
-		DurationRange = {5, 15}
+		DurationRange = {10, 15}
 	}
 }
 
@@ -41,12 +41,19 @@ function NPC.new(model, params)
 	self.RootPart = model:WaitForChild("HumanoidRootPart")
 	self.Head = model:WaitForChild("Head")
 	
-	self.StatesEnabled = params.States or {
+	self.StatesEnabled = {
 		Idle = true,
 		Walking = true,
 		Fleeing = true,
 		Interacting = true
 	}
+	
+	if params.States then
+		if params.States.Idle ~= nil then self.StatesEnabled.Idle = params.States.Idle end
+		if params.States.Walking ~= nil then self.StatesEnabled.Walking = params.States.Walking end
+		if params.States.Fleeing ~= nil then self.StatesEnabled.Fleeing = params.States.Fleeing end
+		if params.States.Interacting ~= nil then self.StatesEnabled.Interacting = params.States.Interacting end
+	end
 	
 	self.CurrentState = "Idle"
 	self.WalkRadius = params.WalkRadius or 30
@@ -172,14 +179,17 @@ function NPC:LoadAnimations()
 	local idleAnim = Instance.new("Animation")
 	idleAnim.AnimationId = IdleVariations[1]
 	self.IdleTrack = self.Animator:LoadAnimation(idleAnim)
+	self.IdleTrack.Looped = true
 	
 	local walkAnim = Instance.new("Animation")
 	walkAnim.AnimationId = "rbxassetid://507777826"
 	self.WalkTrack = self.Animator:LoadAnimation(walkAnim)
+	self.WalkTrack.Looped = true
 	
 	local runAnim = Instance.new("Animation")
 	runAnim.AnimationId = "rbxassetid://507767714"
 	self.RunTrack = self.Animator:LoadAnimation(runAnim)
+	self.RunTrack.Looped = true
 	
 	self.IdleTrack:Play()
 	
@@ -293,55 +303,65 @@ function NPC:HandlePOIArrival()
 		self:SetState("Interacting")
 		
 		task.spawn(function()
-			-- Play initial or enter animation
-			local animId = actionConfig.Sequence and actionConfig.Sequence.Enter or actionConfig.Animations[math.random(1, #actionConfig.Animations)]
-			local anim = Instance.new("Animation")
-			anim.AnimationId = animId
-			self.InteractTrack = self.Animator:LoadAnimation(anim)
-			self.InteractTrack:Play()
-			
-			-- Wait duration
-			-- If this is a sequence, freeze the enter animation at its final frame so they hold the praying pose!
 			if actionConfig.Sequence then
-				task.spawn(function()
-					repeat task.wait() until not self.InteractTrack or self.InteractTrack.Length > 0
-					if self.InteractTrack then
-						task.wait(self.InteractTrack.Length - 0.05)
-						if self.InteractTrack and self.InteractTrack.IsPlaying then
-							-- Freeze the animation on the last frame to hold the pose
-							self.InteractTrack:AdjustSpeed(0)
-							self.InteractTrack.TimePosition = self.InteractTrack.Length - 0.01
-						end
-					end
-				end)
-			end
-			
-			-- Wait duration (this is how long they hold the praying pose)
-			local duration = math.random(actionConfig.DurationRange[1], actionConfig.DurationRange[2])
-			task.wait(duration)
-			
-			if self.CurrentState == "Interacting" then
+				-- Play initial or enter animation
+				local anim = Instance.new("Animation")
+				anim.AnimationId = actionConfig.Sequence.Enter
+				self.InteractTrack = self.Animator:LoadAnimation(anim)
+				self.InteractTrack:Play()
+				
+				-- Freeze the enter animation at its final frame so they hold the praying pose!
+				repeat task.wait() until self.InteractTrack.Length > 0
+				task.wait(self.InteractTrack.Length - 0.05)
+				
+				if self.InteractTrack and self.InteractTrack.IsPlaying then
+					self.InteractTrack:AdjustSpeed(0)
+					self.InteractTrack.TimePosition = self.InteractTrack.Length - 0.01
+				end
+				
+				-- Wait duration (this is how long they hold the praying pose)
+				local duration = actionConfig.DurationRange and math.random(actionConfig.DurationRange[1], actionConfig.DurationRange[2]) or 10
+				task.wait(duration)
+				
 				if self.InteractTrack then
 					self.InteractTrack:Stop()
 					self.InteractTrack = nil
 				end
 				
-				-- Play exit sequence if it exists
-				if actionConfig.Sequence and actionConfig.Sequence.Exit then
-					local exitAnim = Instance.new("Animation")
-					exitAnim.AnimationId = actionConfig.Sequence.Exit
-					local exitTrack = self.Animator:LoadAnimation(exitAnim)
-					exitTrack:Play()
-					exitTrack.Stopped:Wait() -- Yield until the stand-up animation is completely finished
-				end
-				
-				-- Continue pathfinding or go idle
 				if self.CurrentState == "Interacting" then
-					if isFinalPOI then
-						self:SetState("Idle")
-					else
-						self:SetState("Walking")
+					-- Play exit sequence if it exists
+					if actionConfig.Sequence.Exit then
+						local exitAnim = Instance.new("Animation")
+						exitAnim.AnimationId = actionConfig.Sequence.Exit
+						local exitTrack = self.Animator:LoadAnimation(exitAnim)
+						exitTrack:Play()
+						exitTrack.Stopped:Wait() -- Yield until the stand-up animation is completely finished
 					end
+				end
+			else
+				-- Standard looping idle animations (e.g. Market)
+				local animId = actionConfig.Animations[math.random(1, #actionConfig.Animations)]
+				local anim = Instance.new("Animation")
+				anim.AnimationId = animId
+				self.InteractTrack = self.Animator:LoadAnimation(anim)
+				self.InteractTrack.Looped = true
+				self.InteractTrack:Play()
+				
+				local duration = actionConfig.DurationRange and math.random(actionConfig.DurationRange[1], actionConfig.DurationRange[2]) or 10
+				task.wait(duration)
+				
+				if self.InteractTrack then
+					self.InteractTrack:Stop()
+					self.InteractTrack = nil
+				end
+			end
+			
+			if self.CurrentState == "Interacting" then
+				-- Continue pathfinding or go idle
+				if isFinalPOI then
+					self:SetState("Idle")
+				else
+					self:SetState("Walking")
 				end
 			end
 		end)
@@ -455,7 +475,7 @@ function NPC:WalkToPOI()
 	
 	-- Generate sequence if empty
 	if #self.POISequence == 0 then
-		local seqLength = math.random(1, 3)
+		local seqLength = math.random(1, 2)
 		for i = 1, seqLength do
 			table.insert(self.POISequence, pois[math.random(1, #pois)])
 		end
