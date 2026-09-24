@@ -27,3 +27,10 @@ local DataManager = require(script:WaitForChild("DataManager"))
 BookSystemServer.Start()
 PlayerSetupServer.Start()
 DataManager.Init()
+
+local MatchmakingManager = require(script:WaitForChild("Matchmaking"):WaitForChild("MatchmakingManager"))
+MatchmakingManager.Init()
+
+-- Note: GameTableServer's script already calls GameTableServer.Init() at the bottom of its file,
+-- but we should require it here so the file actually executes.
+require(script.Matchmaking:WaitForChild("GameTableServer"))
