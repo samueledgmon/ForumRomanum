@@ -12,6 +12,7 @@ function CameraToggle.Start()
 		Vector3.new(-2, 1, 1), -- State 2: 2 studs left, 1 up, 1 back
 		Vector3.new(0, 2.5, 1),  -- State 3: 1 up (from original 2 up), 1 back
 		Vector3.new(0, 0, 0),    -- State 4: First Person
+		Vector3.new(0, 3, 0),    -- State 5: High overhead view (Board view)
 	}
 
 	local currentStateIndex = 1
@@ -24,6 +25,12 @@ function CameraToggle.Start()
 			
 			-- NOTE for future work: Hiding the mouse icon when in first person mode
 			UserInputService.MouseIconEnabled = false
+		elseif currentStateIndex == 5 then
+			-- Lock zoom for board view
+			player.CameraMinZoomDistance = 0.5
+			player.CameraMaxZoomDistance = 0.5
+			
+			UserInputService.MouseIconEnabled = true
 		else
 			-- Third person
 			player.CameraMinZoomDistance = 2 -- Prevents snapping into first person
@@ -94,7 +101,15 @@ function CameraToggle.Start()
 		if input.KeyCode == Enum.KeyCode.V then
 			-- Toggle iteratively through all states
 			currentStateIndex = currentStateIndex + 1
-			if currentStateIndex > #states then
+			
+			-- Check if we are trying to enter State 5 (Board View)
+			if currentStateIndex == 5 then
+				local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+				local isPlaying = humanoid and humanoid.Sit and humanoid.SeatPart and humanoid.SeatPart.Parent and humanoid.SeatPart.Parent.Name == "GameTable"
+				if not isPlaying then
+					currentStateIndex = 1 -- Skip to state 1 if not playing a game
+				end
+			elseif currentStateIndex > #states then
 				currentStateIndex = 1
 			end
 			
